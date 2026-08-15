@@ -1,45 +1,125 @@
-name: Terraform CI/CD
+name: Terraform
+
+# Composed from github-actions-reusable-workflows. This file declares *what* happens and
+# in what order; the mechanics live in the library, so a fix to plan-comment rendering or
+# a Terraform version bump lands in every repository at once rather than in four copies
+# that drift.
+#
+# Pinned to a tag rather than a branch: a branch reference means someone else's push can
+# change what this pipeline does between two runs of the same commit.
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
-    branches:
-      - main
+    paths: ["environments/**", "modules/**", ".github/workflows/terraform.yml"]
+  push:
+    branches: [main]
+    paths: ["environments/**", "modules/**", ".github/workflows/terraform.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false # never cancel a run that may be mid-apply
 
 jobs:
-  terraform:
+  # Fails only on a NEW orphaned module or a known one drifting in size — not on the four
+  # modules already recorded as a deliberate, deferred decision in ORPHANED-MODULES.md. See
+  # scripts/check_orphan_modules.py for why that distinction matters.
+  orphan-check:
     runs-on: ubuntu-latest
-    env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      AWS_REGION: ${{ secrets.AWS_REGION }}
-      TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
-      TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
-      TF_VAR_db_name: ${{ secrets.DB_NAME }}
-      TF_VAR_s3_bucket_name: ${{ secrets.S3_BUCKET_NAME }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
-      - name: Terraform Format
-        run: terraform fmt -check
-      - name: Terraform Init
-        run: terraform init
-      - name: Terraform Validate
-        run: terraform validate
-      - name: Terraform Plan
-        run: terraform plan
-      - name: Terraform Apply (manual approval)
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-        run: terraform apply -auto-approve
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_REGION: ${{ secrets.AWS_REGION }}
-          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
-          TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
-          TF_VAR_db_name: ${{ secrets.DB_NAME }}
-          TF_VAR_s3_bucket_name: ${{ secrets.S3_BUCKET_NAME }}
+      - uses: actions/checkout@v4
+      - run: python3 scripts/check_orphan_modules.py
+
+  validate:
+    uses: Saikiran6650/github-actions-reusable-workflows/.github/workflows/terraform-validate.yml@v1
+    with:
+      # The composition module is validated too. It has no backend, so a broken module
+      # reference is caught here rather than in the plan job after assuming a role.
+      working_directories: '["modules/three-tier", "environments/dev", "environments/prod"]'
+
+  security:
+    uses: Saikiran6650/github-actions-reusable-workflows/.github/workflows/security-scan.yml@v1
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      frameworks: terraform
+
+  plan:
+    needs: [validate, security]
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, prod]
+    uses: Saikiran6650/github-actions-reusable-workflows/.github/workflows/terraform-plan.yml@v1
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    with:
+      environment: ${{ matrix.environment }}
+      working_directory: environments/${{ matrix.environment }}
+      role_arn: ${{ vars.AWS_PLAN_ROLE_ARN }}
+
+  # Plan-time policy gate. Evaluates the Rego rules from devsecops-pipeline against a real
+  # terraform plan, so a rule about encryption or open ports checks the resource that will
+  # actually be created rather than the HCL that describes it.
+  #
+  # Runs in parallel with `plan` rather than after it: both need the same read-only role and
+  # neither depends on the other's output, so serialising them would only add latency.
+  policy:
+    needs: [validate, security]
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, prod]
+    uses: Saikiran6650/github-actions-reusable-workflows/.github/workflows/terraform-policy.yml@v1
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    with:
+      environment: ${{ matrix.environment }}
+      working_directory: environments/${{ matrix.environment }}
+      role_arn: ${{ vars.AWS_PLAN_ROLE_ARN }}
+      policy_ref: v1.0.0
+
+  apply-dev:
+    # policy is deliberately NOT in needs: it only runs on pull_request, and a job that
+    # was skipped makes every dependant skip too. The gate is enforced by branch
+    # protection requiring the policy check, which cannot be bypassed by editing this file.
+    needs: [validate, security]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    uses: Saikiran6650/github-actions-reusable-workflows/.github/workflows/terraform-apply.yml@v1
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      environment: dev
+      working_directory: environments/dev
+      role_arn: ${{ vars.AWS_APPLY_ROLE_ARN }}
+      # Polls <application_url>/readyz after applying. A successful apply and a working
+      # service are different claims.
+      smoke_test_url_output: application_url
+
+  apply-prod:
+    # dev must succeed first. Promotion is sequential, not parallel — otherwise a change
+    # that breaks dev reaches prod at the same moment.
+    needs: [apply-dev]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    uses: Saikiran6650/github-actions-reusable-workflows/.github/workflows/terraform-apply.yml@v1
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      # The `prod` GitHub Environment carries the required-reviewer rule. That pause is the
+      # real gate, and it lives in repository settings where this pull request cannot edit it.
+      environment: prod
+      working_directory: environments/prod
+      role_arn: ${{ vars.AWS_APPLY_ROLE_ARN }}
+      smoke_test_url_output: application_url
