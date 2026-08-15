@@ -1,0 +1,146 @@
+#!/bin/bash
+#
+# Instance bootstrap.
+#
+# Kept deliberately small. User data that installs and configures an entire application makes
+# boot slow, makes failures hard to debug, and re-runs on every instance replacement. Once the
+# shape of the application stabilises, most of this belongs in a baked AMI built by Packer.
+#
+# Nothing secret appears here. User data is readable from the instance metadata service by
+# anything running on the instance, so the database password is fetched at runtime from
+# Secrets Manager using the instance role rather than being interpolated into this file.
+
+set -euo pipefail
+
+exec > >(tee /var/log/user-data.log | logger -t user-data -s 2>/dev/console) 2>&1
+
+echo "bootstrap starting: environment=${environment} region=${aws_region}"
+
+# ---------------------------------------------------------------------------
+# Packages
+# ---------------------------------------------------------------------------
+dnf install -y docker amazon-cloudwatch-agent jq
+
+systemctl enable --now docker
+
+# ---------------------------------------------------------------------------
+# CloudWatch agent
+#
+# Ships the container logs and, importantly, memory and disk metrics — neither of which EC2
+# reports natively. An instance can be at 99% memory while CloudWatch shows a healthy CPU line.
+# ---------------------------------------------------------------------------
+cat >/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CWAGENT'
+{
+  "agent": { "metrics_collection_interval": 60 },
+  "metrics": {
+    "append_dimensions": {
+      "AutoScalingGroupName": "$${aws:AutoScalingGroupName}",
+      "InstanceId": "$${aws:InstanceId}"
+    },
+    "aggregation_dimensions": [["AutoScalingGroupName"]],
+    "metrics_collected": {
+      "mem": { "measurement": [{ "name": "mem_used_percent", "rename": "MemoryUtilization" }] },
+      "disk": {
+        "measurement": [{ "name": "used_percent", "rename": "DiskUtilization" }],
+        "resources": ["/"],
+        "ignore_file_system_types": ["sysfs", "devtmpfs", "tmpfs"]
+      }
+    }
+  },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/log/user-data.log",
+            "log_group_name": "${log_group_name}",
+            "log_stream_name": "{instance_id}/bootstrap"
+          }
+        ]
+      }
+    }
+  }
+}
+CWAGENT
+
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+  -a fetch-config -m ec2 -s \
+  -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+# ---------------------------------------------------------------------------
+# Database credentials
+#
+# Fetched at boot from Secrets Manager using the instance role. Written to a file readable
+# only by root and passed to the container as an env file, so the password never appears in
+# `docker inspect`, in the process list, or in this script.
+# ---------------------------------------------------------------------------
+install -d -m 0700 /etc/app
+
+DB_PASSWORD=""
+if [[ -n "${db_secret_arn}" ]]; then
+  echo "fetching database credentials from Secrets Manager"
+  SECRET_JSON="$(aws secretsmanager get-secret-value \
+    --secret-id "${db_secret_arn}" \
+    --region "${aws_region}" \
+    --query SecretString --output text)"
+  DB_PASSWORD="$(echo "$SECRET_JSON" | jq -r .password)"
+fi
+
+umask 077
+cat >/etc/app/app.env <<ENVFILE
+APP_ENVIRONMENT=${environment}
+APP_PORT=${app_port}
+APP_LOG_FORMAT=json
+APP_DOCS_ENABLED=false
+APP_ENABLE_CHAOS_ENDPOINTS=false
+APP_DB_HOST=${db_host}
+APP_DB_PORT=${db_port}
+APP_DB_NAME=${db_name}
+APP_DB_PASSWORD=$${DB_PASSWORD}
+APP_ASSETS_BUCKET=${assets_bucket}
+AWS_REGION=${aws_region}
+ENVFILE
+chmod 0600 /etc/app/app.env
+
+# ---------------------------------------------------------------------------
+# Application container
+#
+# --restart=always so a crashed container comes back without waiting for the ASG to replace
+# the whole instance. Read-only root filesystem and dropped capabilities mirror the pod
+# security context the Kubernetes phase will use, so behaviour is consistent across both.
+# ---------------------------------------------------------------------------
+echo "starting application container: ${container_image}"
+
+docker run -d \
+  --name app \
+  --restart=always \
+  --env-file /etc/app/app.env \
+  -p ${app_port}:${app_port} \
+  --read-only \
+  --tmpfs /tmp \
+  --cap-drop=ALL \
+  --security-opt no-new-privileges \
+  --log-driver=awslogs \
+  --log-opt awslogs-region=${aws_region} \
+  --log-opt awslogs-group=${log_group_name} \
+  --log-opt awslogs-stream="$(curl -s -H "X-aws-ec2-metadata-token: $(curl -sX PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')" http://169.254.169.254/latest/meta-data/instance-id)/app" \
+  ${container_image}
+
+# ---------------------------------------------------------------------------
+# Readiness gate
+#
+# Do not report success until the application actually answers. Without this the instance is
+# registered with the load balancer while still starting, and the first requests fail.
+# ---------------------------------------------------------------------------
+echo "waiting for the application to become ready"
+for attempt in $(seq 1 60); do
+  if curl -fsS "http://localhost:${app_port}${health_check_path}" >/dev/null 2>&1; then
+    echo "application ready after $${attempt} attempts"
+    exit 0
+  fi
+  sleep 2
+done
+
+echo "application did not become ready within 120 seconds" >&2
+docker logs app 2>&1 | tail -50 >&2
+exit 1
